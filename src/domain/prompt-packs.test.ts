@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { MAX_PLAYERS_PER_ROOM } from "./game-state";
 import {
   PROMPT_PACK_IDS,
   getPromptPack,
@@ -72,5 +73,13 @@ describe("prompt packs", () => {
         usedPrompts: [],
       }),
     ).toBe(first);
+  });
+
+  it("provides enough unique prompts in every pack for a full room without duplicates", () => {
+    for (const packId of PROMPT_PACK_IDS) {
+      const prompts = getPromptPack(packId).prompts;
+      expect(prompts.length, packId).toBeGreaterThanOrEqual(MAX_PLAYERS_PER_ROOM);
+      expect(new Set(prompts).size, packId).toBe(prompts.length);
+    }
   });
 });

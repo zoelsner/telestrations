@@ -15,6 +15,7 @@ const fixturePlayers: ActiveTask["round"]["players"] = PLAYER_NAMES.map((display
   displayName,
   isCurrentPlayer: index === 0,
   isHost: index === 0,
+  lastSeenAt: 0,
   playerId: `player-${index}` as Id<"players">,
   playerStatus: "connected",
 }));

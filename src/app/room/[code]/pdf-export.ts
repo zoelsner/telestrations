@@ -84,7 +84,7 @@ export async function downloadRevealPdf(reveal: RevealPdfData) {
   document.body.append(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
 }
 
 function toArrayBuffer(bytes: Uint8Array) {
@@ -102,6 +102,7 @@ export async function createRevealPdf(reveal: RevealPdfData, generatedAt = Date.
     players: reveal.players,
     room: reveal.room,
   });
+  const prefetchedImages = await prefetchDrawingImages(manifest);
   const pdfDoc = await PDFDocument.create();
   const fonts = {
     bold: await pdfDoc.embedFont(StandardFonts.HelveticaBold),
@@ -118,14 +119,14 @@ export async function createRevealPdf(reveal: RevealPdfData, generatedAt = Date.
 
   for (const chain of manifest.chains) {
     ensureSpace(state, 92);
-    drawText(state, `${chain.label}: ${chain.ownerName}`, {
+    drawWrappedText(state, `${chain.label}: ${chain.ownerName}`, {
       font: fonts.bold,
       size: 15,
     });
     state.y -= 8;
 
     for (const entry of chain.entries) {
-      await drawEntry(state, entry);
+      await drawEntry(state, entry, prefetchedImages);
     }
 
     state.y -= 8;
@@ -182,21 +183,25 @@ function drawHeader(state: PdfState, manifest: ArchiveManifest) {
   state.y -= 18;
 }
 
-async function drawEntry(state: PdfState, entry: ArchiveEntry) {
+async function drawEntry(
+  state: PdfState,
+  entry: ArchiveEntry,
+  prefetchedImages: Map<string, ArrayBuffer | null>,
+) {
   ensureSpace(state, 56);
-  drawText(state, entry.label, {
+  drawWrappedText(state, entry.label, {
     font: state.fonts.bold,
     indent: 12,
     size: 11,
   });
-  drawText(state, entry.authorName, {
+  drawWrappedText(state, entry.authorName, {
     color: rgb(0.42, 0.42, 0.42),
     indent: 12,
     size: 9,
   });
 
   if (entry.type === "drawing" && !entry.isSkipped && entry.imageUrl) {
-    await drawDrawingImage(state, entry.imageUrl);
+    await drawDrawingImage(state, prefetchedImages.get(entry.imageUrl) ?? null);
     return;
   }
 
@@ -207,15 +212,57 @@ async function drawEntry(state: PdfState, entry: ArchiveEntry) {
   state.y -= 10;
 }
 
-async function drawDrawingImage(state: PdfState, imageUrl: string) {
-  try {
-    const response = await fetch(imageUrl);
+const IMAGE_FETCH_CONCURRENCY = 6;
 
-    if (!response.ok) {
+async function prefetchDrawingImages(manifest: ArchiveManifest) {
+  const urls = Array.from(
+    new Set(
+      manifest.chains.flatMap((chain) =>
+        chain.entries.flatMap((entry) =>
+          entry.type === "drawing" && !entry.isSkipped && entry.imageUrl ? [entry.imageUrl] : [],
+        ),
+      ),
+    ),
+  );
+  const results = new Map<string, ArrayBuffer | null>();
+
+  if (urls.length === 0) {
+    return results;
+  }
+
+  let nextIndex = 0;
+  const workerCount = Math.min(IMAGE_FETCH_CONCURRENCY, urls.length);
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < urls.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const url = urls[index];
+
+        if (!url) {
+          continue;
+        }
+
+        try {
+          const response = await fetch(url);
+          results.set(url, response.ok ? await response.arrayBuffer() : null);
+        } catch {
+          results.set(url, null);
+        }
+      }
+    }),
+  );
+
+  return results;
+}
+
+async function drawDrawingImage(state: PdfState, imageBytes: ArrayBuffer | null) {
+  try {
+    if (imageBytes === null) {
       throw new Error("Drawing image fetch failed.");
     }
 
-    const imageBytes = await response.arrayBuffer();
     const image = await state.pdfDoc.embedPng(imageBytes);
     const maxImageWidth = contentWidth - 24;
     const maxImageHeight = 280;
@@ -256,8 +303,9 @@ function drawText(
     size: number;
   },
 ) {
+  const safeText = sanitizePdfText(text, font);
   ensureSpace(state, size + 8);
-  state.page.drawText(text, {
+  state.page.drawText(safeText, {
     color,
     font,
     size,
@@ -283,7 +331,8 @@ function drawWrappedText(
   },
 ) {
   const lineHeight = size + 5;
-  const lines = wrapText(text, font, size, contentWidth - indent);
+  const safeText = sanitizePdfText(text, font);
+  const lines = wrapText(safeText, font, size, contentWidth - indent);
 
   for (const line of lines) {
     ensureSpace(state, lineHeight);
@@ -298,31 +347,132 @@ function drawWrappedText(
   }
 }
 
-function wrapText(text: string, font: PDFFont, size: number, maxWidth: number) {
-  const words = text.trim().split(/\s+/);
-  const lines: string[] = [];
-  let currentLine = "";
+const ASCII_FALLBACKS: Record<string, string> = {
+  "\u00A0": " ",
+  "\u2010": "-",
+  "\u2011": "-",
+  "\u2012": "-",
+  "\u2013": "-",
+  "\u2014": "--",
+  "\u2018": "'",
+  "\u2019": "'",
+  "\u201C": '"',
+  "\u201D": '"',
+  "\u2026": "...",
+  "\u2212": "-",
+};
 
-  for (const word of words) {
-    const candidate = currentLine.length === 0 ? word : `${currentLine} ${word}`;
+const IGNORED_FORMAT_CODE_POINTS = new Set([0x200b, 0x200c, 0x200d, 0xfe0e, 0xfe0f]);
 
-    if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
-      currentLine = candidate;
+// Standard PDF Helvetica fonts use WinAnsi encoding and throw on emojis or
+// characters outside WinAnsi. Normalize common punctuation and replace any
+// remaining unencodable glyphs so a single Unicode prompt/name never breaks export.
+function sanitizePdfText(text: string, font: PDFFont): string {
+  let result = "";
+  let previousWasFallback = false;
+
+  for (const char of text) {
+    if (char === "\n" || char === "\r") {
+      result += "\n";
+      previousWasFallback = false;
       continue;
+    }
+
+    const codePoint = char.codePointAt(0);
+
+    if (codePoint !== undefined && IGNORED_FORMAT_CODE_POINTS.has(codePoint)) {
+      continue;
+    }
+
+    const normalized = ASCII_FALLBACKS[char] ?? char;
+
+    if (canEncodePdfText(font, normalized)) {
+      result += normalized;
+      previousWasFallback = false;
+    } else if (!previousWasFallback) {
+      result += "?";
+      previousWasFallback = true;
+    }
+  }
+
+  return result;
+}
+
+function canEncodePdfText(font: PDFFont, text: string): boolean {
+  try {
+    font.encodeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function wrapText(text: string, font: PDFFont, size: number, maxWidth: number) {
+  const paragraphs = text.split(/\r?\n/);
+  const lines: string[] = [];
+
+  for (const paragraph of paragraphs) {
+    const trimmed = paragraph.trim();
+
+    if (trimmed.length === 0) {
+      continue;
+    }
+
+    const words = trimmed.split(/\s+/);
+    let currentLine = "";
+
+    for (const word of words) {
+      const candidate = currentLine.length === 0 ? word : `${currentLine} ${word}`;
+
+      if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
+        currentLine = candidate;
+        continue;
+      }
+
+      if (currentLine.length > 0) {
+        lines.push(currentLine);
+        currentLine = "";
+      }
+
+      if (font.widthOfTextAtSize(word, size) <= maxWidth) {
+        currentLine = word;
+        continue;
+      }
+
+      const brokenWord = breakLongWord(word, font, size, maxWidth);
+      const lastChunk = brokenWord.pop() ?? "";
+      lines.push(...brokenWord);
+      currentLine = lastChunk;
     }
 
     if (currentLine.length > 0) {
       lines.push(currentLine);
     }
-
-    currentLine = word;
   }
 
-  if (currentLine.length > 0) {
-    lines.push(currentLine);
+  return lines.length > 0 ? lines : [text.replace(/\r?\n/g, " ")];
+}
+
+function breakLongWord(word: string, font: PDFFont, size: number, maxWidth: number): string[] {
+  const chunks: string[] = [];
+  let chunk = "";
+
+  for (const char of word) {
+    const candidate = chunk + char;
+
+    if (chunk.length > 0 && font.widthOfTextAtSize(candidate, size) > maxWidth) {
+      chunks.push(chunk);
+      chunk = char;
+    } else {
+      chunk = candidate;
+    }
   }
 
-  return lines.length > 0 ? lines : [text];
+  if (chunk.length > 0) {
+    chunks.push(chunk);
+  }
+
+  return chunks;
 }
 
 function ensureSpace(state: PdfState, requiredHeight: number) {
