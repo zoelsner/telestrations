@@ -26,8 +26,8 @@ import { useRouter, useSearchParams } from "next/navigation";
 import {
   FormEvent,
   Suspense,
-  useCallback,
   useEffect,
+  useEffectEvent,
   useRef,
   useState,
   useSyncExternalStore,
@@ -37,7 +37,7 @@ import Image from "next/image";
 import { api } from "../../../../convex/_generated/api";
 import type { Id } from "../../../../convex/_generated/dataModel";
 import { errorMessage } from "@/app/lib/error-message";
-import { DrawingBoard, type DrawingBoardValue } from "@/components/drawing-board";
+import { DrawingBoard, type DrawingBoardHandle } from "@/components/drawing-board";
 import { Button, IconButton, Panel, TextInput } from "@/components/ui";
 import { buildActiveTaskView, type ActiveTaskPreviousEntry } from "@/domain/active-task";
 import { CANVAS_SIZE, DRAWING_BACKGROUND_COLOR } from "@/domain/drawing";
@@ -48,7 +48,6 @@ import { getStartGameGate } from "@/domain/start-game";
 import { MAX_DRAWING_ARTIFACT_BYTES } from "@/domain/submission";
 import { TIMER_SECONDS, getTurnTimerState } from "@/domain/timer";
 import { getOrCreatePlayerToken } from "../../room-session";
-import { downloadRevealPdf } from "./pdf-export";
 
 const PLAYER_COLORS = [
   "var(--app-accent)",
@@ -90,14 +89,6 @@ function RoomPageLive({ code }: { code: string }) {
   const isClaiming = claim.status === "claiming";
 
   const lobby = useQuery(api.rooms.getLobby, playerToken === null ? "skip" : { code, playerToken });
-  const activeTask = useQuery(
-    api.rooms.getActiveTask,
-    playerToken === null ? "skip" : { code, playerToken },
-  );
-  const reveal = useQuery(
-    api.rooms.getReveal,
-    playerToken === null ? "skip" : { code, playerToken },
-  );
   const showActiveTask =
     lobby !== undefined &&
     lobby !== null &&
@@ -108,6 +99,14 @@ function RoomPageLive({ code }: { code: string }) {
     lobby !== null &&
     lobby.currentPlayer !== null &&
     (lobby.room.status === "reveal" || lobby.room.status === "archived");
+  const activeTask = useQuery(
+    api.rooms.getActiveTask,
+    showActiveTask && playerToken !== null ? { code, playerToken } : "skip",
+  );
+  const reveal = useQuery(
+    api.rooms.getReveal,
+    showReveal && playerToken !== null ? { code, playerToken } : "skip",
+  );
   const focusRoom = showActiveTask || showReveal;
   const heartbeatEnabled =
     lobby !== undefined &&
@@ -194,6 +193,20 @@ function RoomPageLive({ code }: { code: string }) {
                   <LoadingRoom />
                 ) : lobby.room.status === "active" ? (
                   <ReclaimSeatPanel code={code} lobby={lobby} playerToken={playerToken} />
+                ) : lobby.room.status === "reveal" || lobby.room.status === "archived" ? (
+                  <div className="grid gap-2" role="status">
+                    <h2 className="font-display text-xl">This game has wrapped up</h2>
+                    <p className="text-sm leading-6 text-[var(--app-muted)]">
+                      Only players can see the final reveal. If you played, open this link in the
+                      browser you used to join.
+                    </p>
+                    <Link
+                      href="/"
+                      className="w-fit text-sm font-semibold text-[var(--app-accent)] underline underline-offset-4"
+                    >
+                      Start a new game
+                    </Link>
+                  </div>
                 ) : (
                   <JoinRoomForm code={code} playerToken={playerToken} />
                 )}
@@ -206,15 +219,96 @@ function RoomPageLive({ code }: { code: string }) {
   );
 }
 
+async function copyText(text: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // A browser can deny clipboard access after an asynchronous mutation.
+  }
+
+  const previousFocus = document.activeElement;
+  const field = document.createElement("textarea");
+  try {
+    field.value = text;
+    field.readOnly = true;
+    field.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
+    document.body.appendChild(field);
+    field.select();
+    field.setSelectionRange(0, text.length);
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    if (previousFocus instanceof HTMLElement) previousFocus.focus({ preventScroll: true });
+  }
+}
+
+function useCopyLink() {
+  const [copied, setCopied] = useState(false);
+  const [manualLink, setManualLink] = useState<string | null>(null);
+  const reset = useRef<number | undefined>(undefined);
+
+  useEffect(() => () => window.clearTimeout(reset.current), []);
+
+  async function copyLink(link: string) {
+    const success = await copyText(link);
+    window.clearTimeout(reset.current);
+    setCopied(success);
+    setManualLink(success ? null : link);
+    if (success) reset.current = window.setTimeout(() => setCopied(false), 1_500);
+  }
+
+  return { copied, copyLink, manualLink, dismiss: () => setManualLink(null) };
+}
+
+function ManualCopyDialog({
+  label,
+  link,
+  onClose,
+}: {
+  label: string;
+  link: string;
+  onClose: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog?.showModal();
+    dialog?.querySelector("input")?.select();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label={label}
+      className="m-auto w-[calc(100%-2rem)] max-w-md rounded-[14px] border border-[var(--app-border)] bg-[var(--app-panel)] p-5 text-[var(--app-ink)] shadow-lg backdrop:bg-black/40"
+      onClose={onClose}
+    >
+      <h2 className="font-display text-lg">{label}</h2>
+      <p className="my-3 text-sm text-[var(--app-muted)]">
+        Automatic copy didn’t work. Select and copy the link below.
+      </p>
+      <TextInput
+        aria-label={label}
+        readOnly
+        value={link}
+        onClick={(event) => event.currentTarget.select()}
+      />
+      <Button className="mt-4 w-full" variant="ink" onClick={() => dialogRef.current?.close()}>
+        Done
+      </Button>
+    </dialog>
+  );
+}
+
 function RoomInviteControls({ code }: { code: string }) {
   const sharePath = `/room/${code}`;
-  const [copied, setCopied] = useState(false);
-
-  async function handleCopyInvite() {
-    await navigator.clipboard.writeText(`${window.location.origin}${sharePath}`);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1_500);
-  }
+  const { copied, copyLink, manualLink, dismiss } = useCopyLink();
 
   return (
     <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center">
@@ -222,10 +316,15 @@ function RoomInviteControls({ code }: { code: string }) {
         <Link2 className="shrink-0" size={16} />
         <span className="truncate">{sharePath}</span>
       </div>
-      <Button className="w-full sm:w-auto" onClick={handleCopyInvite} variant="primary">
+      <Button
+        className="w-full sm:w-auto"
+        onClick={() => copyLink(`${window.location.origin}${sharePath}`)}
+        variant="primary"
+      >
         <Copy size={16} />
         {copied ? "Copied" : "Copy invite link"}
       </Button>
+      {manualLink && <ManualCopyDialog label="Invite link" link={manualLink} onClose={dismiss} />}
     </div>
   );
 }
@@ -372,7 +471,7 @@ function RejoinLinkButton({
   targetPlayerId: Id<"players">;
 }) {
   const issueRejoinLink = useMutation(api.rooms.issueRejoinLink);
-  const [copied, setCopied] = useState(false);
+  const { copied, copyLink, manualLink, dismiss } = useCopyLink();
   const [isIssuing, setIsIssuing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -386,11 +485,9 @@ function RejoinLinkButton({
 
     try {
       const result = await issueRejoinLink({ code, playerToken, targetPlayerId });
-      await navigator.clipboard.writeText(
-        `${window.location.origin}/room/${code}?rejoin=${result.rejoinSecret}`,
+      await copyLink(
+        `${window.location.origin}/room/${code}?rejoin=${encodeURIComponent(result.rejoinSecret)}`,
       );
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1_500);
     } catch (caughtError) {
       setError(errorMessage(caughtError, "Could not create a rejoin link."));
     } finally {
@@ -399,7 +496,7 @@ function RejoinLinkButton({
   }
 
   return (
-    <span className="flex items-center gap-2">
+    <div className="flex items-center gap-2">
       {error ? <span className="text-[11px] break-words text-red-600">{error}</span> : null}
       <IconButton
         disabled={isIssuing}
@@ -414,7 +511,14 @@ function RejoinLinkButton({
           <Link2 size={16} />
         )}
       </IconButton>
-    </span>
+      {manualLink && (
+        <ManualCopyDialog
+          label={`Rejoin link for ${displayName}`}
+          link={manualLink}
+          onClose={dismiss}
+        />
+      )}
+    </div>
   );
 }
 
@@ -430,7 +534,7 @@ function LobbyView({
   playerToken: string | null;
 }) {
   const canIssueRejoin = lobby.currentPlayer?.isHost === true && playerToken !== null;
-  const now = useNow(1_000);
+  const now = useNow(5_000);
 
   return (
     <div>
@@ -527,10 +631,13 @@ export function ActiveTaskSurface({
   code: string;
   playerToken: string;
 }) {
+  const [expiredDeadline, setExpiredDeadline] = useState<number | null>(null);
   if (activeTask === null) {
     return <MissingRoom code={code} />;
   }
 
+  const deadlineAt = activeTask.room.activeDeadlineAt;
+  const expired = deadlineAt === expiredDeadline;
   const taskView = buildActiveTaskView({
     assignment:
       activeTask.assignment === null
@@ -572,7 +679,7 @@ export function ActiveTaskSurface({
           </div>
         </div>
         <div className="flex flex-col gap-2 sm:items-end">
-          <TurnTimer deadlineAt={activeTask.room.activeDeadlineAt} />
+          <TurnTimer key={deadlineAt} deadlineAt={deadlineAt} onExpire={setExpiredDeadline} />
           <RoundProgress round={activeTask.round} />
         </div>
       </div>
@@ -591,15 +698,29 @@ export function ActiveTaskSurface({
             </div>
           ) : null}
 
+          {expired ? (
+            <ExpiredTurnNotice
+              key={deadlineAt}
+              assignmentId={
+                activeTask.currentPlayer?.isHost ? activeTask.assignment?.id : undefined
+              }
+              code={code}
+              playerToken={playerToken}
+            />
+          ) : null}
           {taskView.entryType === "drawing" ? (
             <DrawingTaskForm
+              key={activeTask.assignment?.id ?? taskView.currentTurn}
               code={code}
+              expired={expired}
               playerToken={playerToken}
               submitLabel={taskView.submitLabel}
             />
           ) : (
             <TextTaskForm
+              key={activeTask.assignment?.id ?? taskView.currentTurn}
               code={code}
+              expired={expired}
               entryType={taskView.entryType}
               inputLabel={taskView.inputLabel}
               maxLength={taskView.maxLength}
@@ -624,6 +745,7 @@ export function ActiveTaskSurface({
 
 function TextTaskForm({
   code,
+  expired,
   entryType,
   inputLabel,
   maxLength,
@@ -631,6 +753,7 @@ function TextTaskForm({
   submitLabel,
 }: {
   code: string;
+  expired: boolean;
   entryType: "prompt" | "guess";
   inputLabel: string;
   maxLength: number;
@@ -646,8 +769,9 @@ function TextTaskForm({
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (expired || isSubmitting) return;
 
-    if (!canSubmit || isSubmitting) {
+    if (!canSubmit) {
       setError(`Enter ${maxLength} characters or fewer before submitting.`);
       return;
     }
@@ -678,7 +802,7 @@ function TextTaskForm({
         </span>
         <TextInput
           className="mt-2"
-          disabled={isSubmitting}
+          disabled={expired || isSubmitting}
           maxLength={maxLength}
           onChange={(event) => setText(event.target.value)}
           placeholder={
@@ -695,10 +819,10 @@ function TextTaskForm({
           {normalizedText.length}/{maxLength}
         </span>
       </div>
-      {error ? <ErrorText message={error} /> : null}
+      {!expired && error ? <ErrorText message={error} /> : null}
       <Button
         className="w-full sm:w-fit"
-        disabled={!canSubmit || isSubmitting}
+        disabled={expired || !canSubmit || isSubmitting}
         type="submit"
         variant="primary"
       >
@@ -716,36 +840,28 @@ function TextTaskForm({
 
 function DrawingTaskForm({
   code,
+  expired,
   playerToken,
   submitLabel,
 }: {
   code: string;
+  expired: boolean;
   playerToken: string;
   submitLabel: string;
 }) {
   const generateDrawingUploadUrl = useMutation(api.rooms.generateDrawingUploadUrl);
   const submitEntry = useMutation(api.rooms.submitEntry);
-  const [drawing, setDrawing] = useState<DrawingBoardValue>({
-    exportStatus: { kind: "empty" },
-    strokes: [],
-  });
+  const boardRef = useRef<DrawingBoardHandle>(null);
+  const [canSubmit, setCanSubmit] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const handleDrawingChange = useCallback((value: DrawingBoardValue) => {
-    setDrawing(value);
-  }, []);
-  const canSubmit = drawing.exportStatus.kind === "ready" && drawing.strokes.length > 0;
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (expired || isSubmitting) return;
 
-    if (drawing.exportStatus.kind !== "ready" || drawing.strokes.length === 0 || isSubmitting) {
+    if (!canSubmit) {
       setError("Draw something before submitting.");
-      return;
-    }
-
-    if (drawing.exportStatus.byteSize > MAX_DRAWING_ARTIFACT_BYTES) {
-      setError("This drawing is too large to submit. Try simplifying it.");
       return;
     }
 
@@ -753,10 +869,17 @@ function DrawingTaskForm({
     setIsSubmitting(true);
 
     try {
+      const blob = await boardRef.current?.exportPng();
+      if (!blob || blob.size === 0) {
+        throw new Error("Could not prepare the drawing. Finish your stroke and try again.");
+      }
+      if (blob.size > MAX_DRAWING_ARTIFACT_BYTES) {
+        throw new Error("This drawing is too large to submit. Try simplifying it.");
+      }
+
       const uploadUrl = await generateDrawingUploadUrl({ code, playerToken });
-      const imageBlob = await dataUrlToBlob(drawing.exportStatus.dataUrl);
       const uploadResponse = await fetch(uploadUrl, {
-        body: imageBlob,
+        body: blob,
         headers: { "Content-Type": "image/png" },
         method: "POST",
       });
@@ -776,7 +899,7 @@ function DrawingTaskForm({
         payload: {
           drawing: {
             artifact: {
-              byteSize: drawing.exportStatus.byteSize,
+              byteSize: blob.size,
               height: CANVAS_SIZE.height,
               mimeType: "image/png",
               storageId: uploadJson.storageId,
@@ -801,11 +924,15 @@ function DrawingTaskForm({
 
   return (
     <form className="grid min-w-0 gap-3" onSubmit={handleSubmit}>
-      <DrawingBoard disabled={isSubmitting} onChange={handleDrawingChange} />
-      {error ? <ErrorText message={error} /> : null}
+      <DrawingBoard
+        ref={boardRef}
+        disabled={expired || isSubmitting}
+        onReadyChange={setCanSubmit}
+      />
+      {!expired && error ? <ErrorText message={error} /> : null}
       <Button
         className="w-full sm:w-fit"
-        disabled={!canSubmit || isSubmitting}
+        disabled={expired || !canSubmit || isSubmitting}
         type="submit"
         variant="primary"
       >
@@ -852,11 +979,75 @@ function PreviousEntry({ entry }: { entry: ActiveTaskPreviousEntry }) {
             {entry.label} · Turn {entry.turn}
           </span>
         </div>
-        <p className="mt-2 font-display text-lg leading-7 text-[var(--app-foreground)]">
+        <p className="mt-2 font-display text-lg leading-7 text-[var(--app-foreground)] [overflow-wrap:anywhere]">
           {entry.value}
         </p>
       </div>
     </section>
+  );
+}
+
+function useSkipAssignment(code: string, playerToken: string) {
+  const skipAssignment = useMutation(api.rooms.skipAssignment);
+  const [skippingAssignmentId, setSkippingAssignmentId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleSkip(assignmentId: Id<"assignments">) {
+    if (skippingAssignmentId !== null) {
+      return;
+    }
+
+    setError(null);
+    setSkippingAssignmentId(assignmentId);
+
+    try {
+      await skipAssignment({
+        assignmentId,
+        code,
+        playerToken,
+      });
+    } catch (caughtError) {
+      setError(errorMessage(caughtError, "Could not skip this assignment."));
+    } finally {
+      setSkippingAssignmentId(null);
+    }
+  }
+
+  return { error, handleSkip, skippingAssignmentId };
+}
+
+function ExpiredTurnNotice({
+  assignmentId,
+  code,
+  playerToken,
+}: {
+  assignmentId: Id<"assignments"> | undefined;
+  code: string;
+  playerToken: string;
+}) {
+  const { error, handleSkip, skippingAssignmentId } = useSkipAssignment(code, playerToken);
+  return (
+    <div className="grid gap-2 rounded-[10px] border border-[var(--app-cream-border)] bg-[var(--app-cream)] p-3 text-sm text-[var(--app-cream-text)]">
+      <p role="status" className="font-semibold">
+        Time&apos;s up — this turn will advance shortly.
+      </p>
+      {assignmentId && (
+        <Button
+          className="sm:w-fit"
+          variant="ink"
+          disabled={skippingAssignmentId !== null}
+          onClick={() => handleSkip(assignmentId)}
+        >
+          {skippingAssignmentId ? (
+            <Loader2 className="animate-spin" size={16} />
+          ) : (
+            <SkipForward size={16} />
+          )}
+          Skip my turn
+        </Button>
+      )}
+      {error && <ErrorText message={error} />}
+    </div>
   );
 }
 
@@ -871,30 +1062,8 @@ function WaitingForTurn({
   playerToken: string;
   round: ActiveTask["round"];
 }) {
-  const skipAssignment = useMutation(api.rooms.skipAssignment);
-  const [skippingAssignmentId, setSkippingAssignmentId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  async function handleSkip(player: ActiveTask["round"]["players"][number]) {
-    if (skippingAssignmentId !== null || player.assignmentStatus !== "pending") {
-      return;
-    }
-
-    setError(null);
-    setSkippingAssignmentId(player.assignmentId);
-
-    try {
-      await skipAssignment({
-        assignmentId: player.assignmentId,
-        code,
-        playerToken,
-      });
-    } catch (caughtError) {
-      setError(errorMessage(caughtError, "Could not skip this assignment."));
-    } finally {
-      setSkippingAssignmentId(null);
-    }
-  }
+  const now = useNow(5_000);
+  const { error, handleSkip, skippingAssignmentId } = useSkipAssignment(code, playerToken);
 
   return (
     <div className="grid gap-5 p-4 sm:p-6">
@@ -927,6 +1096,10 @@ function WaitingForTurn({
 
       <section className="grid gap-2" aria-label="Turn status">
         {round.players.map((player) => {
+          const isDisconnected =
+            player.playerStatus !== "removed" &&
+            player.lastSeenAt != null &&
+            isPlayerDisconnected({ lastSeenAt: player.lastSeenAt, now });
           const isPending = player.assignmentStatus === "pending";
           const isSkipping = skippingAssignmentId === player.assignmentId;
 
@@ -964,7 +1137,15 @@ function WaitingForTurn({
                     }
                   >
                     {player.assignmentStatus}
-                    {player.playerStatus !== "connected" ? ` · ${player.playerStatus}` : ""}
+                    {isDisconnected ? (
+                      <span className="ml-2 inline-block rounded-full border border-[var(--app-cream-border)] bg-[var(--app-cream)] px-2 py-0.5 text-[10.5px] font-bold tracking-wide text-[var(--app-cream-text)] uppercase">
+                        Offline
+                      </span>
+                    ) : player.playerStatus !== "connected" ? (
+                      ` · ${player.playerStatus}`
+                    ) : (
+                      ""
+                    )}
                     {player.isHost ? " · Host" : ""}
                   </p>
                 </div>
@@ -984,8 +1165,8 @@ function WaitingForTurn({
                     <Button
                       aria-label={`Skip ${player.displayName}`}
                       className="w-full sm:w-fit"
-                      disabled={isSkipping}
-                      onClick={() => handleSkip(player)}
+                      disabled={skippingAssignmentId !== null}
+                      onClick={() => handleSkip(player.assignmentId)}
                     >
                       {isSkipping ? (
                         <Loader2 className="animate-spin" size={16} />
@@ -1024,9 +1205,19 @@ function InactiveTaskState({ title }: { title: string }) {
   );
 }
 
-function TurnTimer({ deadlineAt }: { deadlineAt: number | undefined }) {
-  const now = useNow(1_000);
+function TurnTimer({
+  deadlineAt,
+  onExpire,
+}: {
+  deadlineAt: number | undefined;
+  onExpire: (deadline: number) => void;
+}) {
+  const now = useNow(1_000, deadlineAt !== undefined);
   const timerState = getTurnTimerState({ deadlineAt, now });
+
+  useEffect(() => {
+    if (deadlineAt !== undefined && timerState.state === "expired") onExpire(deadlineAt);
+  }, [deadlineAt, onExpire, timerState.state]);
 
   if (timerState.state === "off") {
     return null;
@@ -1072,14 +1263,15 @@ function RoundProgress({ round }: { round: ActiveTask["round"] }) {
   );
 }
 
-function useNow(intervalMs: number) {
+function useNow(intervalMs: number, enabled = true) {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
+    if (!enabled) return;
     const intervalId = window.setInterval(() => setNow(Date.now()), intervalMs);
 
     return () => window.clearInterval(intervalId);
-  }, [intervalMs]);
+  }, [enabled, intervalMs]);
 
   return now;
 }
@@ -1133,10 +1325,6 @@ function RoundProgressCell({
 }
 
 function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }) {
-  const [selectedChainId, setSelectedChainId] = useState<string | null>(null);
-  const [isExportingPdf, setIsExportingPdf] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
-
   if (reveal === null) {
     return <MissingRoom code={code} />;
   }
@@ -1145,12 +1333,20 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
     return <InactiveTaskState title="Reveal is not ready" />;
   }
 
+  return <FinalReveal reveal={reveal} />;
+}
+
+function FinalReveal({ reveal }: { reveal: Reveal }) {
+  const selectedButton = useRef<HTMLButtonElement>(null);
+  const [selectedChainId, setSelectedChainId] = useState<string | null>(null);
+  const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
+
   const revealView = buildRevealView({
     chains: reveal.chains,
     selectedChainId,
   });
   const selectedChain = revealView.selectedChain;
-  const revealForExport = reveal;
 
   function selectByOffset(offset: number) {
     const nextItem = revealView.overview[revealView.currentIndex + offset];
@@ -1159,6 +1355,41 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
       setSelectedChainId(nextItem.id);
     }
   }
+
+  const handleArrow = useEffectEvent((event: KeyboardEvent) => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.altKey ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      (event.target instanceof HTMLElement &&
+        (event.target.isContentEditable || event.target.closest("input, textarea, select, button")))
+    ) {
+      return;
+    }
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    selectByOffset(event.key === "ArrowLeft" ? -1 : 1);
+  });
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      handleArrow(event);
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    const button = selectedButton.current;
+    const strip = button?.parentElement;
+    if (button && strip && strip.scrollWidth > strip.clientWidth) {
+      // Keep the selection in view without moving the page vertically.
+      strip.scrollLeft = button.offsetLeft - (strip.clientWidth - button.offsetWidth) / 2;
+    }
+  }, [selectedChain?.id]);
 
   async function handleExportPdf() {
     if (isExportingPdf) {
@@ -1169,7 +1400,8 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
     setIsExportingPdf(true);
 
     try {
-      await downloadRevealPdf(revealForExport);
+      const { downloadRevealPdf } = await import("./pdf-export");
+      await downloadRevealPdf(reveal);
     } catch (caughtError) {
       setExportError(errorMessage(caughtError, "Could not export this PDF."));
     } finally {
@@ -1189,9 +1421,9 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
           </h2>
           {exportError ? <ErrorText message={exportError} /> : null}
         </div>
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
           {reveal.currentPlayer?.isHost === true ? (
-            <Button disabled={isExportingPdf} onClick={handleExportPdf}>
+            <Button className="col-span-2" disabled={isExportingPdf} onClick={handleExportPdf}>
               {isExportingPdf ? (
                 <Loader2 className="animate-spin" size={16} />
               ) : (
@@ -1220,11 +1452,16 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
         </div>
       </div>
 
-      <div className="grid gap-4 p-4 xl:grid-cols-[220px_minmax(0,1fr)]">
-        <nav aria-label="Reveal chains" className="grid content-start gap-2">
+      <div className="grid min-w-0 grid-cols-1 gap-4 p-4 xl:grid-cols-[220px_minmax(0,1fr)]">
+        <nav
+          aria-label="Reveal chains"
+          className="relative flex min-w-0 content-start gap-2 overflow-x-auto overscroll-x-contain xl:grid xl:grid-cols-1 xl:overflow-visible"
+        >
           {revealView.overview.map((item) => (
             <button
-              className={`min-h-12 rounded-[10px] border-[1.5px] px-3 py-2 text-left text-sm transition focus:outline-none focus:ring-4 focus:ring-[var(--app-accent-soft)] ${
+              aria-current={item.isSelected ? "true" : undefined}
+              ref={item.isSelected ? selectedButton : undefined}
+              className={`min-h-12 w-32 shrink-0 rounded-[10px] border-[1.5px] px-3 py-2 text-left text-sm transition-transform active:scale-[0.96] focus-visible:outline-2 focus-visible:-outline-offset-4 focus-visible:outline-[var(--app-accent)] xl:w-full ${
                 item.isSelected
                   ? "border-transparent bg-[var(--app-ink)] text-[var(--app-cream)]"
                   : "border-[var(--app-divider)] bg-white text-[var(--app-foreground)] hover:bg-[var(--app-soft)]"
@@ -1247,8 +1484,8 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
 
         {selectedChain ? (
           <section className="min-w-0">
-            <div className="flex flex-col gap-1 border-b border-[var(--app-border)] pb-3 sm:flex-row sm:items-end sm:justify-between">
-              <div>
+            <div className="flex items-end justify-between gap-2 border-b border-[var(--app-border)] pb-3">
+              <div className="min-w-0 [overflow-wrap:anywhere]">
                 <h3 className="font-display text-xl text-[var(--app-foreground)]">
                   {selectedChain.label}
                 </h3>
@@ -1256,12 +1493,12 @@ function RevealSurface({ code, reveal }: { code: string; reveal: Reveal | null }
                   Started by {selectedChain.ownerName}
                 </p>
               </div>
-              <p className="text-sm text-[var(--app-muted)]">
+              <p className="shrink-0 text-sm text-[var(--app-muted)] tabular-nums">
                 {revealView.currentIndex + 1}/{revealView.chainCount}
               </p>
             </div>
 
-            <div className="mt-4 grid gap-3">
+            <div className="mt-4 grid grid-cols-1 gap-3 [overflow-wrap:anywhere]">
               {selectedChain.entries.map((entry) => (
                 <RevealEntryCard entry={entry} key={entry.id} />
               ))}
@@ -1377,7 +1614,7 @@ function ReclaimSeatPanel({
   lobby: Lobby;
   playerToken: string;
 }) {
-  const now = useNow(1_000);
+  const now = useNow(5_000);
   const reclaimSeat = useMutation(api.rooms.reclaimSeat);
   const [pendingId, setPendingId] = useState<Id<"players"> | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1835,16 +2072,6 @@ function RoomUnavailable({ code }: { code: string }) {
       </div>
     </main>
   );
-}
-
-async function dataUrlToBlob(dataUrl: string) {
-  const response = await fetch(dataUrl);
-
-  if (!response.ok) {
-    throw new Error("Could not prepare drawing image.");
-  }
-
-  return await response.blob();
 }
 
 function isStorageUploadResponse(value: unknown): value is { storageId: Id<"_storage"> } {

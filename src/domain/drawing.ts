@@ -111,9 +111,9 @@ export function undoDrawingChange(history: DrawingHistory): DrawingHistory {
   }
 
   return withHistoryFlags({
-    redoStack: [cloneStrokes(history.strokes), ...history.redoStack],
-    strokes: cloneStrokes(previousStrokes),
-    undoStack: history.undoStack.slice(0, -1).map(cloneStrokes),
+    redoStack: [history.strokes, ...history.redoStack],
+    strokes: previousStrokes,
+    undoStack: history.undoStack.slice(0, -1),
   });
 }
 
@@ -125,17 +125,17 @@ export function redoDrawingChange(history: DrawingHistory): DrawingHistory {
   }
 
   return withHistoryFlags({
-    redoStack: remainingRedoStack.map(cloneStrokes),
-    strokes: cloneStrokes(nextStrokes),
-    undoStack: [...history.undoStack.map(cloneStrokes), cloneStrokes(history.strokes)],
+    redoStack: remainingRedoStack,
+    strokes: nextStrokes,
+    undoStack: [...history.undoStack, history.strokes],
   });
 }
 
 function commitSnapshot(history: DrawingHistory, nextStrokes: DrawingStroke[]): DrawingHistory {
   return withHistoryFlags({
     redoStack: [],
-    strokes: cloneStrokes(nextStrokes),
-    undoStack: [...history.undoStack.map(cloneStrokes), cloneStrokes(history.strokes)],
+    strokes: nextStrokes,
+    undoStack: [...history.undoStack, history.strokes],
   });
 }
 
@@ -155,10 +155,6 @@ function withHistoryFlags({
     strokes,
     undoStack,
   };
-}
-
-function cloneStrokes(strokes: DrawingStroke[]): DrawingStroke[] {
-  return strokes.map(cloneStroke);
 }
 
 function cloneStroke(stroke: DrawingStroke): DrawingStroke {

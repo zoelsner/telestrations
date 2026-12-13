@@ -239,6 +239,7 @@ const activeTaskResult = v.union(
           displayName: v.string(),
           isCurrentPlayer: v.boolean(),
           isHost: v.boolean(),
+          lastSeenAt: v.optional(v.number()),
           playerId: v.id("players"),
           playerStatus: v.union(
             v.literal("connected"),
@@ -822,6 +823,9 @@ export const getActiveTask = query({
     const skippedCount = roundAssignments.filter(
       (roundAssignment) => roundAssignment.status === "skipped",
     ).length;
+    const pendingCount = roundAssignments.filter(
+      (roundAssignment) => roundAssignment.status === "pending",
+    ).length;
 
     return {
       assignment:
@@ -858,9 +862,8 @@ export const getActiveTask = query({
         status: room.status,
       },
       round: {
-        completedCount: submittedCount + skippedCount,
-        pendingCount: roundAssignments.filter((assignment) => assignment.status === "pending")
-          .length,
+        completedCount: roundAssignments.length - pendingCount,
+        pendingCount,
         players: roundAssignments
           .map((roundAssignment) => {
             const player = playersById.get(roundAssignment.playerId);
@@ -875,6 +878,7 @@ export const getActiveTask = query({
               displayName: player.displayName,
               isCurrentPlayer: currentPlayer?._id === player._id,
               isHost: player.isHost,
+              lastSeenAt: player.lastSeenAt,
               playerId: player._id,
               playerStatus: player.status,
             };
@@ -1188,21 +1192,32 @@ export const startGame = mutation({
       });
     }
 
+    const activeDeadlineAt = getTurnDeadline({
+      entryType: startEntryType,
+      settings: room.settings,
+      turnStartedAt: now,
+    });
+
     await ctx.db.patch(room._id, {
       status: "active",
       currentTurn: startTurn,
       currentEntryType: startEntryType,
       currentTurnStartedAt: now,
-      activeDeadlineAt: getTurnDeadline({
-        entryType: startEntryType,
-        settings: room.settings,
-        turnStartedAt: now,
-      }),
+      activeDeadlineAt,
       startedAt: now,
       updatedAt: now,
     });
 
+    if (activeDeadlineAt !== undefined) {
+      await ctx.scheduler.runAt(
+        activeDeadlineAt + TURN_EXPIRY_GRACE_MS,
+        internal.rooms.expireRoomTurn,
+        { roomId: room._id },
+      );
+    }
+
     return {
+      ...(activeDeadlineAt === undefined ? {} : { activeDeadlineAt }),
       roomId: room._id,
       code: room.code,
       currentTurn: startTurn,
@@ -1908,6 +1923,14 @@ async function advanceRoomAfterTurnIfReady(
     currentTurnStartedAt: now,
     updatedAt: now,
   });
+
+  if (activeDeadlineAt !== undefined) {
+    await ctx.scheduler.runAt(
+      activeDeadlineAt + TURN_EXPIRY_GRACE_MS,
+      internal.rooms.expireRoomTurn,
+      { roomId: room._id },
+    );
+  }
 
   return {
     advanced: true,
